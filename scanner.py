@@ -4,6 +4,7 @@
 #          -> bullish flip above all EMAs (like EDGEUSDT)
 # Output : 2H chart + 1D chart per hit -> Telegram photos
 # Dedup  : same coin alerted once per 24h (across ALL exchanges)
+# Fix    : always request latest candles (since=) + stale-data check
 # ============================================================
 import os, sys, json, time, warnings
 from datetime import datetime, timezone, timedelta
@@ -18,7 +19,7 @@ import matplotlib.pyplot as plt
 
 # ---------------- SETTINGS ----------------
 EXCHANGES = ["binanceusdm", "bybit", "okx", "gate", "bitget", "mexc",
-             "kucoinfutures", "htx", "bingx", "phemex", "bitmart"]   # priority order
+             "kucoinfutures", "htx", "bingx", "phemex"]   # priority order
 INCLUDE_LIVE_CANDLE   = True
 CANDLES_SHOW          = 130
 DROP_LOOKBACK         = 150
@@ -40,6 +41,8 @@ C6, C12, C20 = "#E58AD8", "#F5A133", "#7A4DFF"
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TG_CHAT  = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+TF_MS = {"1h": 3600 * 1000, "2h": 2 * 3600 * 1000, "1d": 24 * 3600 * 1000}
 
 # Stock tickers listed as perps (excluded, crypto only). Edit freely.
 STOCK_BASES = {"TSLA","NVDA","AAPL","MSFT","GOOGL","GOOG","AMZN","META","COIN","MSTR","HOOD",
@@ -92,9 +95,11 @@ def tg_photo(path, caption=""):
 
 # ---------------- DATA ----------------
 def fetch_raw(ex, sym, tf, limit):
+    """Always ask for the LATEST candles by passing since (fixes KuCoin returning old data)."""
     for _ in range(3):
         try:
-            return ex.fetch_ohlcv(sym, tf, limit=limit)
+            since = int(time.time() * 1000) - (limit + 2) * TF_MS[tf]
+            return ex.fetch_ohlcv(sym, tf, since=since, limit=limit)
         except Exception:
             time.sleep(1)
     return None
@@ -105,17 +110,26 @@ def to_df(o):
     d = d[~d.index.duplicated(keep="last")].drop(columns="t").sort_index()
     return d
 
+def is_fresh(df, tf):
+    """Last candle must be recent, otherwise the data is stale and must be ignored."""
+    age = datetime.now(timezone.utc) - df.index[-1].to_pydatetime()
+    return age <= timedelta(milliseconds=TF_MS[tf] * 2.5)
+
 def fetch_2h(ex, sym):
     if "2h" in (ex.timeframes or {}):
-        o = fetch_raw(ex, sym, "2h", 300)
+        o = fetch_raw(ex, sym, "2h", 200)
         if not o or len(o) < 90:
             return None, None
         r = to_df(o)
+        if not is_fresh(r, "2h"):
+            return None, None
     else:
         o = fetch_raw(ex, sym, "1h", 500)
         if not o or len(o) < 180:
             return None, None
         d = to_df(o)
+        if not is_fresh(d, "1h"):
+            return None, None
         r = d.resample("2h", label="left", closed="left").agg(
             {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
     if not INCLUDE_LIVE_CANDLE and len(r) and r.index[-1] + timedelta(hours=2) > datetime.now(timezone.utc):
@@ -126,10 +140,13 @@ def fetch_2h(ex, sym):
     return r, chg24
 
 def fetch_1d(ex, sym):
-    o = fetch_raw(ex, sym, "1d", 300)
+    o = fetch_raw(ex, sym, "1d", 200)
     if not o or len(o) < 20:
         return None
-    return to_df(o)
+    d = to_df(o)
+    if not is_fresh(d, "1d"):
+        return None
+    return d
 
 def add_emas(df):
     c = df["close"]
@@ -282,6 +299,9 @@ def draw(exname, base, df, chg24, info, tf="2h"):
 
 # ---------------- SCAN ----------------
 def load_exchange(name):
+    if not hasattr(ccxt, name):
+        print(f"[{name}] not available in this ccxt version, skipped")
+        return None, None, []
     try:
         ex = getattr(ccxt, name)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
         markets = ex.load_markets()
@@ -321,7 +341,6 @@ def main():
         ex, markets, syms = load_exchange(name)
         if not syms:
             continue
-        # skip coins already alerted in last 24h or already found on a higher-priority exchange
         todo = []
         for s in syms:
             b = markets[s]["base"]
