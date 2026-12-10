@@ -1,0 +1,70 @@
+name: 2H Multi-CEX Scanner
+
+on:
+  schedule:
+    # main run every 4h (minute 7, not 0, because :00 is the busiest time and runs get dropped)
+    - cron: "7 */4 * * *"
+    # backup runs: skipped automatically if the main run already worked
+    - cron: "27 */4 * * *"
+    - cron: "47 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even if a scan ran recently"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate (run only if last scan was 3h+ ago)
+        id: gate
+        run: |
+          NOW=$(date +%s)
+          LAST=0
+          [ -f last_run.txt ] && LAST=$(cat last_run.txt)
+          AGE=$((NOW - LAST))
+          echo "Last scan was ${AGE}s ago"
+          if [ "$AGE" -lt 10800 ] && [ "${{ github.event.inputs.force }}" != "true" ]; then
+            echo "run=false" >> $GITHUB_OUTPUT
+            echo "Skipping: a scan already ran in this 4h window."
+          else
+            echo "run=true" >> $GITHUB_OUTPUT
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        if: steps.gate.outputs.run == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Run scanner
+        if: steps.gate.outputs.run == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner.py
+
+      - name: Save state (24h dedup + last run time)
+        if: steps.gate.outputs.run == 'true' && success()
+        run: |
+          date +%s > last_run.txt
+          git config user.name "scanner-bot"
+          git config user.email "scanner-bot@users.noreply.github.com"
+          git add state.json last_run.txt || true
+          git diff --cached --quiet || (git commit -m "update state" && git pull --rebase && git push)
