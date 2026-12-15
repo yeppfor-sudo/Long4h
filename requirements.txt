@@ -1,6 +1,0 @@
-ccxt
-numpy
-pandas
-matplotlib
-requests
-six
