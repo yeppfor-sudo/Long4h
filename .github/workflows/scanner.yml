@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install requests pandas matplotlib mplfinance
+      - run: pip install requests pandas matplotlib mplfinance six
 
       - name: Run scanner
         env:
