@@ -1,186 +1,251 @@
-import os, io, json, time, threading
-import requests
+# MEXC: Daily Top 15 (last 2 days) + Confirmed Minute-TF Breakdown -> Telegram
+import os, time, threading, requests
+from io import BytesIO
+import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import mplfinance as mpf
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from matplotlib.backends.backend_pdf import PdfPages
+from concurrent.futures import ThreadPoolExecutor
 
-# ===== SETTINGS =====
-MIN_PUMP = float(os.getenv("MIN_PUMP", "25"))  # open -> close %
-LOOKBACK_HOURS = 24
-REPEAT_HOURS = 24
-CHART_CANDLES = 100
-TF = 4 * 3600
-STATE_FILE = "sent.json"
-BASES = ["https://api.mexc.com", "https://contract.mexc.com"]
+# ---------- SETTINGS ----------
+TF_MIN = 30         # 1, 5, 15, 30 or 60
+TOP_N = 15
+DAYS = 2
+SUPPORT_BARS = 10
+RECENT_HOURS = 24
 
-TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+TF = f"{TF_MIN}M"
+INTERVAL = f"Min{TF_MIN}"
+TF_SEC = TF_MIN * 60
+RECENT_BARS = RECENT_HOURS * 60 // TF_MIN
+BASE = "https://contract.mexc.com/api/v1/contract"
+BOT = os.environ["TELEGRAM_BOT_TOKEN"]
+CHAT = os.environ["TELEGRAM_CHAT_ID"]
 
-session = requests.Session()
+# ---------- TELEGRAM ----------
+def tg(method, data, files=None):
+    for attempt in range(5):
+        wait = 3
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{BOT}/{method}",
+                              data={"chat_id": CHAT, **data},
+                              files=files, timeout=90).json()
+            if r.get("ok"):
+                time.sleep(1.2)
+                return
+            wait = r.get("parameters", {}).get("retry_after", 3)
+            print("Telegram error:", r.get("description"))
+        except Exception as e:
+            print("Telegram error:", type(e).__name__)
+        time.sleep(wait + 1)
+    raise RuntimeError("Telegram send failed")
+
+# ---------- MEXC API ----------
 lock = threading.Lock()
 last_call = [0.0]
 
-def get_json(path, params=None, retries=5):
-    for i in range(retries):
-        with lock:  # rate limit
+def get_json(url, params=None):
+    for attempt in range(5):
+        with lock:
             wait = 0.12 - (time.time() - last_call[0])
             if wait > 0:
                 time.sleep(wait)
             last_call[0] = time.time()
         try:
-            j = session.get(BASES[i % 2] + path, params=params, timeout=15).json()
-            if j.get("success"):
-                return j["data"]
+            r = requests.get(url, params=params, timeout=20).json()
+            if r.get("success"):
+                return r["data"]
         except Exception:
             pass
-        time.sleep(1 + i)
+        time.sleep(1 + attempt)
     return None
 
 def get_symbols():
-    data = get_json("/api/v1/contract/detail")
+    data = get_json(f"{BASE}/detail")
     if not data:
-        raise SystemExit("Could not load MEXC pairs")
-    skip = ("stock", "commodit", "forex", "index", "indices", "metal")
-    out = []
+        raise RuntimeError("MEXC contract list did not load.")
+    bad_words = ["stock", "forex", "commodit", "metal", "indices", "etf"]
+    bad_bases = {"XAU", "XAG", "SILVER", "GOLD", "USOIL", "UKOIL",
+                 "NAS100", "SPX500", "US30", "EUR", "GBP", "JPY"}
+    symbols = []
     for c in data:
         s = c.get("symbol", "")
-        tags = " ".join(c.get("conceptPlate") or []).lower()
-        if c.get("state") != 0 or not s.endswith(("_USDT", "_USDC")):
+        tags = " ".join(map(str, c.get("conceptPlate") or [])).lower()
+        if c.get("quoteCoin") != "USDT" or c.get("state") != 0:
             continue
-        if "STOCK" in s or any(k in tags for k in skip):
+        if "STOCK" in s or s.split("_")[0] in bad_bases:
             continue
-        out.append(s)
-    return out
+        if any(w in tags for w in bad_words):
+            continue
+        symbols.append(s)
+    return symbols
 
-def get_klines(symbol):
-    """Includes the current (live) candle."""
+def klines(symbol, interval, seconds, bars):
     end = int(time.time())
-    d = get_json(f"/api/v1/contract/kline/{symbol}",
-                 {"interval": "Hour4", "start": end - 200 * TF, "end": end})
-    if d is None:
+    d = get_json(f"{BASE}/kline/{symbol}",
+                 {"interval": interval, "start": end - seconds * bars, "end": end})
+    if not d or not d.get("time"):
         return None
-    if not d.get("time"):
-        return pd.DataFrame()
-    df = pd.DataFrame({
-        "time": d["time"], "Open": d["open"], "High": d["high"],
-        "Low": d["low"], "Close": d["close"], "Volume": d["vol"]
-    }).astype(float)
-    df.index = (pd.to_datetime(df["time"], unit="s", utc=True)
-                  .dt.tz_convert("Asia/Karachi").dt.tz_localize(None))
+    df = pd.DataFrame({k: d[k] for k in ["time", "open", "high", "low", "close", "vol"]})
+    df = df.astype(float).sort_values("time")
+    df.index = pd.to_datetime(df["time"], unit="s")
     return df
 
-def scan(symbol):
-    df = get_klines(symbol)
+def add_ema(df):
+    for n in (6, 12, 20):
+        df[f"ema{n}"] = df["close"].ewm(span=n, adjust=False).mean()
+    return df
+
+def daily_data(symbol):
+    df = klines(symbol, "Day1", 86400, 150)
     if df is None:
-        return symbol, None
-    if df.empty:
-        return symbol, []
+        return None
     now = time.time()
-    close_time = df["time"] + TF
-    pump = (df["Close"] / df["Open"] - 1) * 100
-    mask = (close_time <= now) & (close_time > now - LOOKBACK_HOURS * 3600) & (pump > MIN_PUMP)
-    return symbol, [(t, pump[t]) for t in df.index[mask]]
+    df = df[df["time"] + 86400 <= now]
+    if len(df) < 2 or now - df["time"].iloc[-1] > 3 * 86400:
+        return None
+    return symbol, add_ema(df.copy())
 
-def make_chart(symbol, df, candle_time, pump):
-    emas = {n: df["Close"].ewm(span=n, adjust=False).mean() for n in (6, 12, 20)}
-    d = df.tail(CHART_CANDLES)
-    colors = mpf.make_marketcolors(up="#2ebd85", down="#f6465d",
-                                   edge="inherit", wick="inherit", volume="inherit")
-    style = mpf.make_mpf_style(marketcolors=colors, facecolor="white",
-                               gridcolor="#f0f0f0", y_on_right=True)
-    plots = [mpf.make_addplot(emas[n].tail(CHART_CANDLES), color=c, width=1)
-             for n, c in zip((6, 12, 20), ("#f0b90b", "#e040fb", "#7e57c2"))]
-    if candle_time in d.index:
-        arrow = pd.Series(float("nan"), index=d.index)
-        arrow[candle_time] = d.loc[candle_time, "Low"] * 0.96
-        plots.append(mpf.make_addplot(arrow, type="scatter", marker="^",
-                                      markersize=120, color="#2962ff"))
-    fig, _ = mpf.plot(d, type="candle", style=style, volume=True, addplot=plots,
-                      figsize=(12, 7), returnfig=True,
-                      title=f"{symbol}  4H  |  +{pump:.2f}%  |  EMA 6/12/20")
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
-    plt.close(fig)
-    return buf.getvalue()
+def minute_data(symbol):
+    df = klines(symbol, INTERVAL, TF_SEC, min(RECENT_BARS + 300, 2000))
+    if df is None:
+        return None
+    df = df[df["time"] + TF_SEC <= time.time()]
+    return add_ema(df.copy()) if len(df) >= 60 else None
 
-def send_photo(image, caption):
-    url = f"https://api.telegram.org/bot{TOKEN}/sendPhoto"
-    for _ in range(5):
-        try:
-            r = requests.post(url, data={"chat_id": CHAT_ID, "caption": caption},
-                              files={"photo": ("chart.png", image, "image/png")},
-                              timeout=60)
-            j = r.json()
-            if j.get("ok"):
-                return True
-            print("Telegram error:", j.get("description"))
-            time.sleep(j.get("parameters", {}).get("retry_after", 3))
-        except Exception as e:
-            print("Telegram request failed:", type(e).__name__)
-            time.sleep(3)
-    return False
+# ---------- BREAKDOWN LOGIC ----------
+def find_breakdown(m):
+    o, l, c = m["open"].values, m["low"].values, m["close"].values
+    e20 = m["ema20"].values
+    n = len(m)
+    first = max(SUPPORT_BARS, n - RECENT_BARS)
+    for i in range(n - 2, first - 1, -1):
+        support = l[i - SUPPORT_BARS:i].min()
+        if (c[i] < o[i] and c[i] < support and c[i] < e20[i]
+                and np.all(c[i + 1:] < support)):
+            return i, support
+    return None
 
-def load_state():
-    try:
-        with open(STATE_FILE) as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        data = {}
-    cutoff = time.time() - REPEAT_HOURS * 3600
-    return {s: t for s, t in data.items() if t > cutoff}
+# ---------- CHART ----------
+def draw(ax, axv, df, title, level=None, mark=None, bars=90):
+    if mark is not None:
+        bars = max(bars, len(df) - mark + 30)
+    start = max(0, len(df) - bars)
+    d = df.iloc[start:]
+    x = np.arange(len(d))
+    colors = np.where(d["close"] >= d["open"], "#00B897", "#F6465D")
+    ax.vlines(x, d["low"], d["high"], color=colors, linewidth=1)
+    height = (d["close"] - d["open"]).abs()
+    height = np.maximum(height, d["close"] * 0.0003)
+    ax.bar(x, height, bottom=d[["open", "close"]].min(axis=1), color=colors, width=0.7)
+    for n, col in ((6, "#F0B90B"), (12, "#E84FA0"), (20, "#7B61FF")):
+        ax.plot(x, d[f"ema{n}"], color=col, linewidth=1, label=f"EMA{n}")
+    if level is not None:
+        ax.axhline(level, color="black", linestyle="--", linewidth=1, label="Broken support")
+    if mark is not None and mark >= start:
+        j = mark - start
+        ax.annotate("Breakdown", xy=(j, d["high"].iloc[j]), xytext=(0, 30),
+                    textcoords="offset points", ha="center", color="#F6465D",
+                    arrowprops=dict(arrowstyle="->", color="#F6465D"))
+    ax.set_title(title, loc="left", fontweight="bold")
+    ax.legend(loc="upper left", fontsize=8, frameon=False)
+    axv.bar(x, d["vol"], color=colors, width=0.7)
+    step = max(1, len(d) // 6)
+    labels = (d.index + pd.Timedelta(hours=5)).strftime("%d %b %H:%M")
+    for a in (ax, axv):
+        a.grid(color="#EEEEEE")
+        a.yaxis.tick_right()
+        a.set_xlim(-1, len(d) + 1)
+        a.set_xticks(x[::step])
+    ax.set_xticklabels([])
+    axv.set_xticklabels(labels[::step], fontsize=8)
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
-
+# ---------- SCAN ----------
 def main():
-    state = load_state()
-    save_state(state)
     symbols = get_symbols()
     print(f"Scanning {len(symbols)} pairs...")
+    with ThreadPoolExecutor(6) as ex:
+        daily = dict(r for r in ex.map(daily_data, symbols) if r)
+    print(f"Daily data loaded: {len(daily)}/{len(symbols)}")
+    if not daily:
+        raise RuntimeError("No daily data.")
 
-    results, failed = [], 0
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        for f in as_completed([ex.submit(scan, s) for s in symbols]):
-            symbol, hits = f.result()
-            if hits is None:
-                failed += 1
-            elif hits:
-                t, p = max(hits, key=lambda x: x[1])
-                results.append((symbol, t, p))
+    pct = pd.DataFrame({s: df["close"].pct_change() * 100
+                        for s, df in daily.items()}).sort_index()
+    hits = {}
+    for day in pct.index[-DAYS:]:
+        best = pct.loc[day].dropna().nlargest(TOP_N)
+        for rank, (sym, gain) in enumerate(best.items(), 1):
+            hits.setdefault(sym, []).append((day, gain, rank))
 
-    results.sort(key=lambda x: x[2], reverse=True)
-    print(f"Found: {len(results)} | Failed: {failed}")
+    candidates = list(hits)
+    with ThreadPoolExecutor(6) as ex:
+        minute = dict(zip(candidates, ex.map(minute_data, candidates)))
 
-    send_errors = 0
-    for symbol, t, pump in results:
-        if symbol in state:
-            print(f"{symbol}: already sent in last {REPEAT_HOURS}h")
-            continue
-        df = get_klines(symbol)  # fresh data for real-time chart
-        if df is None or df.empty:
-            send_errors += 1
-            continue
-        price = df["Close"].iloc[-1]
-        since = (price / df.loc[t, "Close"] - 1) * 100 if t in df.index else 0
-        link = f"https://futures.mexc.com/exchange/{symbol}"
-        caption = (f"🚀 {symbol} (4H)\n"
-                   f"Candle pump: +{pump:.2f}%\n"
-                   f"Candle open: {t:%d-%b %H:%M} PKT\n"
-                   f"Live price: {price:g}\n"
-                   f"Since candle close: {since:+.2f}%\n{link}")
-        if send_photo(make_chart(symbol, df, t, pump), caption):
-            state[symbol] = time.time()
-            save_state(state)
-            time.sleep(1.5)
-        else:
-            send_errors += 1
+    rows, found = [], []
+    for sym in candidates:
+        m = minute[sym]
+        res = find_breakdown(m) if m is not None else None
+        status = "CONFIRMED" if res else ("No" if m is not None else "No data")
+        dates = ", ".join((d + pd.Timedelta(hours=8)).strftime("%d/%m")
+                          for d, _, _ in hits[sym])
+        times = len(hits[sym])
+        best_rank = min(r for _, _, r in hits[sym])
+        best_gain = max(g for _, g, _ in hits[sym])
+        rows.append([sym, times, best_rank, f"{best_gain:+.1f}%", dates, status])
+        if res:
+            found.append((sym, times, best_rank, dates, daily[sym], m, res[0], res[1]))
 
-    if send_errors or (symbols and failed > len(symbols) * 0.2):
-        raise SystemExit(f"Problems: send errors={send_errors}, load failures={failed}")
+    cols = ["Pair", "Times", "Best Rank", "Best Day", "Top 15 Dates", f"{TF} Breakdown"]
+    table = pd.DataFrame(rows, columns=cols).sort_values(
+        [f"{TF} Breakdown", "Times", "Best Rank"], ascending=[True, False, True])
+    found.sort(key=lambda f: f[5].index[f[6]], reverse=True)
+    print(table.to_string(index=False))
+
+    now_pk = pd.Timestamp.now(tz="Asia/Karachi")
+    tg("sendMessage", {"text": f"MEXC {TF} Breakdown Scan\n{now_pk:%d %b %H:%M} PKT\n"
+                               f"Candidates: {len(candidates)} | Confirmed: {len(found)}"})
+
+    pdf_name = f"MEXC_{TF}_Breakdown_{now_pk:%Y%m%d_%H%M}.pdf"
+    with PdfPages(pdf_name) as pdf:
+        for p in range(0, len(table), 30):
+            part = table.iloc[p:p + 30]
+            fig, ax = plt.subplots(figsize=(11, 11))
+            ax.axis("off")
+            ax.set_title(f"Daily Top {TOP_N} in last {DAYS} days - "
+                         f"{len(found)} confirmed {TF} breakdowns", fontweight="bold")
+            t = ax.table(cellText=part.values, colLabels=cols, loc="upper center",
+                         cellLoc="center",
+                         colWidths=[0.20, 0.08, 0.12, 0.12, 0.28, 0.20])
+            t.auto_set_font_size(False)
+            t.set_fontsize(8)
+            t.scale(1, 1.5)
+            pdf.savefig(fig)
+            plt.close(fig)
+
+        for sym, times, best_rank, dates, d1, m, i, level in found:
+            fig, axes = plt.subplots(4, 1, figsize=(11, 14), constrained_layout=True,
+                                     gridspec_kw={"height_ratios": [3, 1, 3, 1]})
+            when = m.index[i] + pd.Timedelta(hours=5, minutes=TF_MIN)
+            draw(axes[0], axes[1], m,
+                 f"{sym} | {TF} | Breakdown close {when:%d %b %H:%M} PKT",
+                 level=level, mark=i)
+            draw(axes[2], axes[3], d1,
+                 f"{sym} | 1D | Top {TOP_N}: {times}x ({dates}), best rank #{best_rank}")
+            pdf.savefig(fig)
+            img = BytesIO()
+            fig.savefig(img, format="png", dpi=110)
+            plt.close(fig)
+            tg("sendPhoto",
+               {"caption": f"🔻 {sym} {TF} breakdown\nClose: {when:%d %b %H:%M} PKT\n"
+                           f"Broken support: {level:.8g}\nLast price: {m['close'].iloc[-1]:.8g}"},
+               files={"photo": (f"{sym}.png", img.getvalue())})
+
+    with open(pdf_name, "rb") as f:
+        tg("sendDocument", {"caption": "Full PDF report"},
+           files={"document": (pdf_name, f.read())})
 
 if __name__ == "__main__":
     main()
