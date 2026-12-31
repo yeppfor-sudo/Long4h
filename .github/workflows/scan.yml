@@ -1,0 +1,55 @@
+name: MEXC Breakdown Scanner
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "35 */4 * * *"   # backup, UTC
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: mexc-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Skip backup if this 4h slot is already done
+        id: slot
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          now=$(date -u +%s)
+          start=$(date -u -d "@$((now - now % 14400))" +%Y-%m-%dT%H:%M:%SZ)
+          count=$(gh run list -R "$GITHUB_REPOSITORY" --workflow scan.yml --status success --json createdAt --jq "[.[] | select(.createdAt >= \"$start\")] | length")
+          if [ "$count" -gt 0 ]; then echo "done=true" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/checkout@v4
+        if: steps.slot.outputs.done != 'true'
+
+      - uses: actions/setup-python@v5
+        if: steps.slot.outputs.done != 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Run scanner
+        if: steps.slot.outputs.done != 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          pip install requests "pandas<3" numpy matplotlib
+          python scanner.py
+
+      - name: Alert on failure
+        if: failure()
+        env:
+          BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          curl -s "https://api.telegram.org/bot$BOT/sendMessage" -d chat_id="$CHAT" -d text="MEXC scanner failed. Check GitHub Actions."
