@@ -2,4 +2,4 @@ requests
 pandas<3
 numpy<2.5
 matplotlib
-six
+scikit-learn
