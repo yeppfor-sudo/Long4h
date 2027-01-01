@@ -17,7 +17,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run scanner and AI
+      - name: Run scanner
         env:
           PAIRS: ${{ inputs.pairs }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -25,4 +25,3 @@ jobs:
         run: |
           pip install -r requirements.txt
           python scanner.py
-          python ai_model.py
